@@ -19,6 +19,12 @@ export interface LastSyncState {
   baseCommitSha: string;
   baseTreeSha: string;
   files: Record<string, FileSyncRecord>;
+  /**
+   * Commit SHA of the nearest enclosing local `.git/HEAD` observed at the time
+   * of this sync, if any. Lets subsequent runs detect when native `git` moved
+   * the working tree outside Easy Git.
+   */
+  localGitHeadSha?: string;
 }
 
 /**
@@ -234,6 +240,10 @@ export interface SyncResult {
   excalidrawMissingCompanion?: number;
   /** Number of conflicts auto-resolved by mtime heuristic (local-was-newer). */
   autoResolvedConflicts?: number;
+  /** Safety notice explaining why automatic conflict resolution (mtime and/or
+   * 3-way merge) was skipped on this run (e.g. local `.git/HEAD` drift or
+   * stale sync state). */
+  autoResolveSafetyWarning?: string;
   /** Number of local files backed up to `.easy-git-backup/` before being
    * overwritten or deleted by the pull side of this run. */
   backupsCreated?: number;

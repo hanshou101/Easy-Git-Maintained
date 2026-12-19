@@ -59,14 +59,20 @@ import {
 } from "./line-endings";
 import { hasHiddenPathSegment } from "./hidden-paths";
 import { collectDeclaredSubmodules } from "./submodules";
+import {
+  assessConflictSafety,
+  autoResolveByMtime,
+  resolveLocalGitHead,
+} from "./conflict-safety";
 import { merge as diff3Merge } from "node-diff3";
 
-/** Counts returned by applyPullModify so runOnce can sum them into the
- * sync result. Only the keys whose count > 0 are set. */
+/** Counts and post-write mtime returned by applyPullModify so runOnce can sum
+ * restore counts into the sync result and persist the actual disk mtime. */
 interface PullRestoreCounts {
   calloutsRestored?: number;
   highlightsRestored?: number;
   mathMacrosRestored?: number;
+  mtime?: number;
 }
 
 export interface SyncEngineDeps {
@@ -75,11 +81,13 @@ export interface SyncEngineDeps {
   saveSettings: () => Promise<void>;
   /** Resolve conflicts. Returns the same list with `resolution` set, or null
    * if the user cancelled. The destination is passed so the modal title can
-   * disambiguate when a mapping has multiple destinations. */
+   * disambiguate when a mapping has multiple destinations. Optional
+   * `safetyWarning` explains why automatic resolution was paused. */
   resolveConflicts: (
     mapping: FolderMapping,
     destination: MappingDestination,
     conflicts: ConflictEntry[],
+    safetyWarning?: string,
   ) => Promise<ConflictEntry[] | null>;
 }
 
@@ -306,31 +314,53 @@ export class SyncEngine {
     // affected by a single sync run cluster in one folder.
     const backupTimestamp = formatBackupTimestamp(new Date());
 
+    // Read nearest enclosing local `.git/HEAD` (if any) so we can detect
+    // coexistence drift before running automatic conflict resolution and
+    // record the observed HEAD into lastSyncState on completion.
+    const localGitHead = await resolveLocalGitHead(
+      this.deps.app.vault.adapter,
+      mapping.vaultFolder,
+    );
+
     // 6. Resolve conflicts.
     let conflictPlan: ResolvedConflictPlan = { extraActions: [], keepBothRenames: [] };
     if (plan.conflicts.length > 0) {
-      // 6.0 Pre-pass: auto-resolve `both-edited` conflicts where the local
-      // file's mtime is decisively newer than what we recorded at last sync.
-      // Gated on settings.autoResolveByMtime (default on).
-      if (this.deps.settings.autoResolveByMtime !== false) {
-        const autoResolved = autoResolveByMtime(
-          plan.conflicts,
-          localScan.files,
-          lastState,
-        );
-        baseResult.autoResolvedConflicts =
-          (baseResult.autoResolvedConflicts ?? 0) + autoResolved;
+      const safety = assessConflictSafety({
+        localGitHead,
+        lastSyncState: destination.lastSyncState,
+        lastSyncAt: destination.lastSyncAt,
+        remoteCommitTimestampMs: head.commitTimestampMs,
+      });
+
+      const autoMergeRequested = this.deps.settings.autoMergeText !== false;
+      const autoMtimeRequested = this.deps.settings.autoResolveByMtime !== false;
+      const hasBothEdited = plan.conflicts.some((c) => c.kind === "both-edited");
+      const safetyBlockedAuto =
+        hasBothEdited &&
+        Boolean(safety.warning) &&
+        ((autoMtimeRequested && !safety.allowAutoResolveByMtime) ||
+          (autoMergeRequested && !safety.allowThreeWayMerge));
+
+      if (safetyBlockedAuto && safety.warning) {
+        baseResult.autoResolveSafetyWarning = safety.warning;
+        if (this.deps.settings.debugLogging) {
+          console.log(
+            `Easy Git (${mapping.name}): conflict safety guard active (${safety.reasons.join(", ")})`,
+          );
+        }
       }
 
-      // 6.05 Pre-pass: 3-way text merge for `both-edited` conflicts where
+      // 6.0 Pre-pass: 3-way text merge FIRST for `both-edited` conflicts where
       // both sides edited disjoint regions of the same file. Uses GitHub's
       // stored blob at `lastSyncState.files[path].sha` as the common
-      // ancestor — that's the same blob both sides forked from. Files
-      // are pre-merged in the vault (with a backup) so the push side
-      // emits the merged content via the normal keep-local path.
+      // ancestor — that's the same blob both sides forked from. Running this
+      // before mtime auto-resolve preserves disjoint remote edits instead of
+      // discarding them. Skipped when local `.git/HEAD` moved outside Easy Git
+      // (a stale base blob can silently resurrect deleted text).
       // Gated on settings.autoMergeText (default on).
-      if (this.deps.settings.autoMergeText !== false) {
-        const mergedCount = await this.tryThreeWayMerges(
+      const mergeConflictedPaths = new Set<string>();
+      if (autoMergeRequested && safety.allowThreeWayMerge) {
+        const mergeOutcome = await this.tryThreeWayMerges(
           client,
           destination,
           mapping,
@@ -339,10 +369,33 @@ export class SyncEngine {
           lastState,
           backupTimestamp,
         );
-        if (mergedCount > 0) {
+        if (mergeOutcome.merged > 0) {
           baseResult.mergedConflicts =
-            (baseResult.mergedConflicts ?? 0) + mergedCount;
+            (baseResult.mergedConflicts ?? 0) + mergeOutcome.merged;
         }
+        for (const p of mergeOutcome.conflictedPaths) {
+          mergeConflictedPaths.add(p);
+        }
+      }
+
+      // 6.05 Pre-pass: auto-resolve remaining `both-edited` conflicts where
+      // local mtime is decisively newer than BOTH lastSyncState's mtime AND
+      // the remote head commit timestamp, the mapping is not dormant, no
+      // enclosing `.git` repo is out of sync, and 3-way merge did not detect
+      // an overlapping text conflict.
+      // Gated on settings.autoResolveByMtime (default on).
+      if (autoMtimeRequested && safety.allowAutoResolveByMtime) {
+        const autoResolved = autoResolveByMtime(
+          plan.conflicts,
+          localScan.files,
+          lastState,
+          {
+            remoteCommitTimestampMs: head.commitTimestampMs,
+            skipPaths: mergeConflictedPaths,
+          },
+        );
+        baseResult.autoResolvedConflicts =
+          (baseResult.autoResolvedConflicts ?? 0) + autoResolved;
       }
 
       // 6.1 If anything is still unresolved, ask the user. Otherwise skip
@@ -354,6 +407,7 @@ export class SyncEngine {
           mapping,
           destination,
           plan.conflicts,
+          safetyBlockedAuto ? safety.warning : undefined,
         );
         if (!resolvedList) {
           baseResult.conflicts = plan.conflicts;
@@ -386,19 +440,21 @@ export class SyncEngine {
     let calloutsRestored = 0;
     let highlightsRestored = 0;
     let mathMacrosRestored = 0;
-    const accumulate = (c: PullRestoreCounts) => {
+    const pulledMtimes = new Map<string, number>();
+    const accumulate = (path: string, c: PullRestoreCounts) => {
       if (c.calloutsRestored) calloutsRestored += c.calloutsRestored;
       if (c.highlightsRestored) highlightsRestored += c.highlightsRestored;
       if (c.mathMacrosRestored) mathMacrosRestored += c.mathMacrosRestored;
+      if (c.mtime !== undefined) pulledMtimes.set(path, c.mtime);
     };
     for (const action of actions) {
       if (action.op === "pull-modify") {
         const fullPath = vaultPathFor(mapping, action.path);
         const backed = await this.backupVaultFile(mapping, fullPath, backupTimestamp);
         if (backed) backupsCreated += 1;
-        accumulate(await this.applyPullModify(mapping, destination, action, client));
+        accumulate(action.path, await this.applyPullModify(mapping, destination, action, client));
       } else if (action.op === "pull-add") {
-        accumulate(await this.applyPullModify(mapping, destination, action, client));
+        accumulate(action.path, await this.applyPullModify(mapping, destination, action, client));
       } else if (action.op === "pull-delete") {
         const fullPath = vaultPathFor(mapping, action.path);
         const backed = await this.backupVaultFile(mapping, fullPath, backupTimestamp);
@@ -467,6 +523,8 @@ export class SyncEngine {
       localScan.files,
       remote,
       lastState,
+      pulledMtimes,
+      localGitHead.kind === "commit" ? localGitHead.commitSha : undefined,
     );
     destination.lastSyncState = newState;
     destination.lastSyncAt = Date.now();
@@ -755,8 +813,9 @@ export class SyncEngine {
     localFiles: Record<string, LocalFileEntry>,
     lastState: Record<string, FileSyncRecord>,
     backupTimestamp: string,
-  ): Promise<number> {
+  ): Promise<{ merged: number; conflictedPaths: Set<string> }> {
     let merged = 0;
+    const conflictedPaths = new Set<string>();
     const rewriteOn = isRewriteEnabled(mapping) && mapping.direction !== "pull";
 
     for (const c of conflicts) {
@@ -798,7 +857,12 @@ export class SyncEngine {
           splitLinesForMerge(baseText),
           splitLinesForMerge(remoteText),
         );
-        if (result.conflict) continue;
+        if (result.conflict) {
+          // Overlapping edits on the same lines — leave for the modal and do
+          // not allow mtime auto-resolve to silently discard remote's lines.
+          conflictedPaths.add(c.path);
+          continue;
+        }
 
         // Backup the existing local content before overwrite.
         await this.backupVaultFile(mapping, vaultPath, backupTimestamp);
@@ -825,10 +889,11 @@ export class SyncEngine {
         merged += 1;
       } catch {
         // Any failure (network, decode, write) → leave for the modal.
+        conflictedPaths.add(c.path);
         continue;
       }
     }
-    return merged;
+    return { merged, conflictedPaths };
   }
 
   /**
@@ -1145,6 +1210,14 @@ export class SyncEngine {
           await this.createOrFallbackBinary(fullPath, buf);
         }
       }
+      // Capture post-write disk mtime so computeNewState does not persist a
+      // stale pre-pull mtime (or undefined on pull-add) into lastSyncState.
+      try {
+        const postStat = await this.deps.app.vault.adapter.stat(fullPath);
+        counts.mtime = postStat?.mtime ?? Date.now();
+      } catch {
+        counts.mtime = Date.now();
+      }
     } catch (e) {
       throw annotateWithPath(e, fullPath);
     }
@@ -1446,38 +1519,6 @@ function formatBackupTimestamp(d: Date): string {
 }
 
 /**
- * Auto-resolve `both-edited` conflicts where the local file's mtime is
- * decisively newer than the mtime recorded in lastSyncState. Mutates the
- * conflicts in place to set `resolution: "keep-local"` when the heuristic
- * is confident. Other conflict kinds and ambiguous cases are left alone.
- *
- * The 2-second grace handles filesystem mtime jitter and intra-sync writes.
- * "Local is newer" is the safe direction to auto-resolve in: it just means
- * we're pushing the user's recent edit. "Remote is newer" requires more
- * signal (we don't have remote-side mtime) so it stays a user decision.
- */
-function autoResolveByMtime(
-  conflicts: ConflictEntry[],
-  localFiles: Record<string, LocalFileEntry>,
-  lastState: Record<string, FileSyncRecord>,
-): number {
-  const GRACE_MS = 2000;
-  let count = 0;
-  for (const c of conflicts) {
-    if (c.resolution) continue;
-    if (c.kind !== "both-edited") continue;
-    const local = localFiles[c.path];
-    const last = lastState[c.path];
-    if (!local?.mtime || !last?.mtime) continue;
-    if (local.mtime > last.mtime + GRACE_MS) {
-      c.resolution = "keep-local";
-      count += 1;
-    }
-  }
-  return count;
-}
-
-/**
  * Remove paths that are tracked by other destinations of the same mapping.
  * Used in the pull-multi-source case to keep each destination focused on its
  * own subset of the shared vault folder.
@@ -1511,6 +1552,8 @@ function computeNewState(
   localFiles: Record<string, LocalFileEntry>,
   remote: Record<string, RemoteFileEntry>,
   prior: Record<string, FileSyncRecord>,
+  pulledMtimes: ReadonlyMap<string, number>,
+  localGitHeadSha?: string,
 ): LastSyncState {
   const files: Record<string, FileSyncRecord> = { ...prior };
 
@@ -1530,7 +1573,7 @@ function computeNewState(
           files[action.path] = {
             sha: r.sha,
             size: r.size,
-            mtime: l?.mtime,
+            mtime: pulledMtimes.get(action.path) ?? l?.mtime,
           };
         }
         break;
@@ -1559,6 +1602,7 @@ function computeNewState(
     baseCommitSha: newCommitSha,
     baseTreeSha,
     files,
+    ...(localGitHeadSha ? { localGitHeadSha } : {}),
   };
 }
 

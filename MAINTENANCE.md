@@ -76,6 +76,7 @@ npm run test:crlf
 npm run test:hidden
 npm run test:submodule
 npm run test:upstream
+npm run test:conflict
 npm run build
 npm run lint
 git diff --check

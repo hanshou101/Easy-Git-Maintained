@@ -111,6 +111,17 @@
   margin-bottom: 1rem;
 }
 
+.easy-git-conflict-warning {
+  padding: 0.6rem 0.75rem;
+  margin-bottom: 0.85rem;
+  border-left: 3px solid var(--text-warning);
+  border-radius: 4px;
+  background-color: var(--background-secondary-alt);
+  color: var(--text-normal);
+  font-size: 0.9em;
+  line-height: 1.4;
+}
+
 .easy-git-conflict-row {
   padding: 0.5rem;
   border: 1px solid var(--background-modifier-border);

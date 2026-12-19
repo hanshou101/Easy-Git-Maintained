@@ -99,8 +99,8 @@ export default class EasyGitPlugin extends Plugin {
       // Must go through saveSettings(), not saveData(), or the engine would
       // write the token straight back into data.json after every sync.
       saveSettings: () => this.saveSettings(),
-      resolveConflicts: (mapping, destination, conflicts) =>
-        this.openConflictModal(mapping, destination, conflicts),
+      resolveConflicts: (mapping, destination, conflicts, safetyWarning) =>
+        this.openConflictModal(mapping, destination, conflicts, safetyWarning),
     });
 
     this.settingsTab = new EasyGitSettingTab(this.app, this);
@@ -1004,19 +1004,26 @@ export default class EasyGitPlugin extends Plugin {
     mapping: FolderMapping,
     destination: MappingDestination,
     conflicts: ConflictEntry[],
+    safetyWarning?: string,
   ): Promise<ConflictEntry[] | null> {
     const title =
       mapping.destinations.length > 1
         ? `${mapping.name} → ${destinationLabel(destination)}`
         : mapping.name;
     return new Promise((resolve) => {
-      new ConflictResolutionModal(this.app, title, conflicts, (result) => {
-        if (!result.applied) {
-          resolve(null);
-          return;
-        }
-        resolve(result.resolutions);
-      }).open();
+      new ConflictResolutionModal(
+        this.app,
+        title,
+        conflicts,
+        (result) => {
+          if (!result.applied) {
+            resolve(null);
+            return;
+          }
+          resolve(result.resolutions);
+        },
+        safetyWarning,
+      ).open();
     });
   }
 }

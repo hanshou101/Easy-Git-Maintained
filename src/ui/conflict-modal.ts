@@ -9,6 +9,7 @@ export interface ConflictModalResult {
 export class ConflictResolutionModal extends Modal {
   private conflicts: ConflictEntry[];
   private mappingName: string;
+  private safetyWarning?: string;
   private resolver: (result: ConflictModalResult) => void;
   private resolved = false;
 
@@ -17,11 +18,13 @@ export class ConflictResolutionModal extends Modal {
     mappingName: string,
     conflicts: ConflictEntry[],
     onDone: (result: ConflictModalResult) => void,
+    safetyWarning?: string,
   ) {
     super(app);
     this.mappingName = mappingName;
     this.conflicts = conflicts.map((c) => ({ ...c, resolution: c.resolution }));
     this.resolver = onDone;
+    this.safetyWarning = safetyWarning;
   }
 
   onOpen(): void {
@@ -31,6 +34,12 @@ export class ConflictResolutionModal extends Modal {
     contentEl.createEl("p", {
       text: `${this.conflicts.length} file${this.conflicts.length === 1 ? "" : "s"} changed on both sides of "${this.mappingName}". Choose what to keep for each.`,
     });
+    if (this.safetyWarning) {
+      contentEl.createDiv({
+        cls: "easy-git-conflict-warning",
+        text: this.safetyWarning,
+      });
+    }
 
     const listEl = contentEl.createDiv({ cls: "easy-git-conflict-list" });
     const rowRefreshers: Array<() => void> = [];

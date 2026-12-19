@@ -491,15 +491,16 @@ export class EasyGitSettingTab extends PluginSettingTab {
     parent.createEl("p", {
       attr: { style: "margin-top:0; color: var(--text-muted);" },
       text:
-        "Three layers stop a conflict modal from popping up when there's a safe answer: " +
-        "mtime auto-resolve catches single-user device drift, 3-way merge catches disjoint edits, " +
-        "anything left over is shown for you to decide.",
+        "Three layers handle conflicts safely: 3-way text merge runs first for disjoint edits, " +
+        "mtime auto-resolve handles remaining files only when local mtime is decisively newer than both last sync and the remote commit " +
+        "(paused automatically if a coexisting local .git repo moved or the mapping has been dormant), " +
+        "and anything ambiguous is shown for you to decide.",
     });
 
     new Setting(parent)
       .setName("Auto-resolve by local mtime")
       .setDesc(
-        "When local was clearly edited after the last sync (2s grace), keep local without asking. Safe direction only — the reverse stays a user decision.",
+        "After 3-way merge, keep local without asking only when local mtime is decisively newer than both last sync (2s grace) and the remote head commit (60s margin). Automatically skipped for overlapping text conflicts, dormant mappings (>7d), or drifted local .git repositories.",
       )
       .addToggle((t) =>
         t
@@ -513,7 +514,7 @@ export class EasyGitSettingTab extends PluginSettingTab {
     new Setting(parent)
       .setName("3-way merge text files")
       .setDesc(
-        "For Markdown and other text files where both sides edited disjoint regions, merge automatically using GitHub's stored base blob as the common ancestor.",
+        "Runs first for Markdown and other text files where both sides edited disjoint regions, merging automatically against GitHub's stored base blob. Automatically skipped if a coexisting local .git repository moved outside Easy Git.",
       )
       .addToggle((t) =>
         t

@@ -4,6 +4,11 @@ import { GitHubApiError, GitHubClient } from "./client";
 export interface BranchHead {
   commitSha: string;
   treeSha: string;
+  /**
+   * Latest commit timestamp (epoch ms) parsed from author/committer dates on
+   * the pinned remote head commit, when provided by the host API.
+   */
+  commitTimestampMs?: number;
 }
 
 export interface RepoInfo {
@@ -140,16 +145,34 @@ export async function getBranchHead(
   branch: string,
 ): Promise<BranchHead> {
   const data = await client.request<{
-    // GitHub: commit.sha + nested commit.commit.tree.sha
-    // Forgejo: commit.id (flat, no nested commit object)
-    commit: { sha?: string; id?: string; commit?: { tree: { sha: string } } };
+    // GitHub: commit.sha + nested commit.commit.tree.sha + author/committer dates
+    // Forgejo: commit.id + commit.timestamp (flat, no nested commit object)
+    commit: {
+      sha?: string;
+      id?: string;
+      timestamp?: string;
+      commit?: {
+        tree: { sha: string };
+        author?: { date?: string };
+        committer?: { date?: string };
+      };
+    };
   }>("GET", `/repos/${owner}/${repo}/branches/${encodeURIComponent(branch)}`);
 
   const commitSha = data.commit.sha ?? data.commit.id ?? "";
+  const branchTimestampMs = parseLatestTimestampMs(
+    data.commit.commit?.committer?.date,
+    data.commit.commit?.author?.date,
+    data.commit.timestamp,
+  );
 
   // GitHub includes the tree SHA in the branch response; use it directly.
   if (data.commit.commit?.tree?.sha) {
-    return { commitSha, treeSha: data.commit.commit.tree.sha };
+    return {
+      commitSha,
+      treeSha: data.commit.commit.tree.sha,
+      ...(branchTimestampMs !== undefined ? { commitTimestampMs: branchTimestampMs } : {}),
+    };
   }
 
   // Forgejo omits the tree SHA from the branch response — fetch the git
@@ -158,13 +181,43 @@ export async function getBranchHead(
   // Forgejo: { commit: { tree: { sha } } } nested under commit
   const gitCommit = await client.request<{
     tree?: { sha: string };
-    commit?: { tree: { sha: string } };
+    author?: { date?: string };
+    committer?: { date?: string };
+    commit?: {
+      tree: { sha: string };
+      author?: { date?: string };
+      committer?: { date?: string };
+    };
   }>(
     "GET",
     `/repos/${owner}/${repo}/git/commits/${commitSha}`,
   );
   const treeSha = gitCommit.tree?.sha ?? gitCommit.commit?.tree?.sha ?? "";
-  return { commitSha, treeSha };
+  const commitTimestampMs = parseLatestTimestampMs(
+    branchTimestampMs !== undefined ? new Date(branchTimestampMs).toISOString() : undefined,
+    gitCommit.committer?.date,
+    gitCommit.author?.date,
+    gitCommit.commit?.committer?.date,
+    gitCommit.commit?.author?.date,
+  );
+  return {
+    commitSha,
+    treeSha,
+    ...(commitTimestampMs !== undefined ? { commitTimestampMs } : {}),
+  };
+}
+
+function parseLatestTimestampMs(
+  ...dates: Array<string | undefined>
+): number | undefined {
+  let latest: number | undefined;
+  for (const raw of dates) {
+    if (!raw) continue;
+    const parsed = Date.parse(raw);
+    if (!Number.isFinite(parsed)) continue;
+    if (latest === undefined || parsed > latest) latest = parsed;
+  }
+  return latest;
 }
 
 export async function getTreeRecursive(

@@ -221,11 +221,11 @@ Bidirectional mappings use the full 3-way diff (with `lastSyncState` as the comm
 
 ## Conflict handling
 
-When both sides of a sync changed a file since the last sync, Easy Git resolves it through a layered approach. Each step handles a different category; what survives lands in the conflict modal.
+When both sides of a sync changed a file since the last sync, Easy Git resolves it through a safety-first layered approach. Each step handles a different category; what survives lands in the conflict modal.
 
-1. **mtime auto-resolve.** If your local file's mtime is decisively newer than what we recorded at last sync, the engine takes that as "you edited this locally" and resolves to **keep local**. Covers the common single-user-on-multiple-devices case.
-2. **3-way text merge.** For text files where both sides edited *disjoint* regions, the engine fetches the common ancestor blob from GitHub (using `lastSyncState.files[path].sha` — the SHA both sides forked from), runs a 3-way diff, and if the merge is clean, writes the merged content locally. The pre-merge content is backed up first (see below). Skipped for binary files and for `.md` files in mappings with wikilink rewrite on (where merging rewritten markdown back to the vault would destroy your wikilink notation).
-3. **Conflict modal.** Anything still ambiguous opens the modal with **keep local / keep remote / keep both** per file, plus bulk **Apply to all unset** buttons.
+1. **3-way text merge (runs first).** For text files where both sides edited *disjoint* regions, the engine fetches the common ancestor blob from GitHub (using `lastSyncState.files[path].sha` — the SHA both sides forked from), runs a 3-way diff, and if the merge is clean, writes the merged content locally so neither side's edits are lost. The pre-merge content is backed up first (see below). Skipped for binary files, `.md` files in mappings with wikilink rewrite on, and mappings whose coexisting local `.git` repository moved `HEAD` outside Easy Git (where the stored base blob is stale).
+2. **mtime auto-resolve (safety-gated).** For remaining `both-edited` conflicts (such as binary files or when 3-way merge is disabled), Easy Git resolves to **keep local** only when the local file's mtime is decisively newer than **both** `lastSyncState`'s mtime (2s grace) **and** the remote branch head commit timestamp (60s margin). It is automatically skipped when 3-way merge already found an overlapping text conflict, when the mapping has been dormant (> 7 days since last sync), when the remote commit timestamp is unavailable, or when an enclosing local `.git` repository's `HEAD` does not match Easy Git's synced commit.
+3. **Conflict modal.** Anything still ambiguous opens the modal with **keep local / keep remote / keep both** per file, bulk **Apply to all unset** buttons, and a warning banner whenever a safety guard paused automatic resolution.
 
 In all three paths, local files are protected by the backup mechanism below.
 

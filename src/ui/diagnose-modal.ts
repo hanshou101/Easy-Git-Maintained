@@ -15,6 +15,7 @@ import {
 } from "../types";
 import { isExcluded } from "../sync/exclusion";
 import { hasHiddenPathSegment } from "../sync/hidden-paths";
+import { resolveLocalGitHead } from "../sync/conflict-safety";
 
 export interface DiagnoseModalOptions {
   mapping: FolderMapping;
@@ -55,6 +56,8 @@ interface DiagnosticReport {
     remoteFolder: string;
     lastSyncAt?: string;
     lastSyncCommit?: string;
+    lastSyncLocalGitHead?: string;
+    localGitHead?: string;
     lastSyncError?: string;
   };
   auth: {
@@ -232,9 +235,19 @@ export class DiagnoseModal extends Modal {
     // .easygitignore content (best-effort read via adapter).
     const localIgnore = await this.readLocalIgnore(mapping);
 
-    // LastSyncState paths.
+    // LastSyncState paths + enclosing local .git HEAD (if any).
     const lastFiles = destination.lastSyncState?.files ?? {};
     const lastPaths = Object.keys(lastFiles).sort();
+    const localGit = await resolveLocalGitHead(
+      this.app.vault.adapter,
+      mapping.vaultFolder,
+    );
+    const localGitHeadLabel =
+      localGit.kind === "commit"
+        ? `${localGit.commitSha} (${localGit.gitDir})`
+        : localGit.kind === "unreadable"
+          ? `unreadable: ${localGit.reason} (${localGit.gitDir})`
+          : undefined;
 
     // Diff.
     const remotePaths = new Set(remoteScan?.paths ?? []);
@@ -279,6 +292,8 @@ export class DiagnoseModal extends Modal {
           ? new Date(destination.lastSyncAt).toISOString()
           : undefined,
         lastSyncCommit: destination.lastSyncState?.baseCommitSha,
+        lastSyncLocalGitHead: destination.lastSyncState?.localGitHeadSha,
+        localGitHead: localGitHeadLabel,
         lastSyncError: destination.lastSyncError,
       },
       auth,
@@ -579,6 +594,9 @@ export class DiagnoseModal extends Modal {
       "Remote folder": r.destination.remoteFolder,
       "Last sync at": r.destination.lastSyncAt ?? "(never)",
       "Last sync commit": r.destination.lastSyncCommit?.slice(0, 7) ?? "(none)",
+      ...(r.destination.localGitHead
+        ? { "Local .git HEAD": r.destination.localGitHead }
+        : {}),
       "Last sync error": r.destination.lastSyncError ?? "(none)",
     });
 
@@ -855,6 +873,12 @@ export class DiagnoseModal extends Modal {
     kv("Remote folder", r.destination.remoteFolder);
     kv("Last sync at", r.destination.lastSyncAt ?? "(never)");
     kv("Last sync commit", r.destination.lastSyncCommit ?? "(none)");
+    if (r.destination.lastSyncLocalGitHead) {
+      kv("Last sync local .git HEAD", r.destination.lastSyncLocalGitHead);
+    }
+    if (r.destination.localGitHead) {
+      kv("Local .git HEAD", r.destination.localGitHead);
+    }
     kv("Last sync error", r.destination.lastSyncError ?? "(none)");
     lines.push("");
 
